@@ -27,12 +27,14 @@ public class NavigationActivity extends AppCompatActivity {
         test1Btn.setOnClickListener(v -> {
             // Navigate to Test1Activity (you must create it)
             Intent intent = new Intent(NavigationActivity.this, QuestionActivity.class);
+            intent.putExtra("userName",getIntent().getStringExtra("userName"));
             startActivity(intent);
         });
 
         test2Btn.setOnClickListener(v -> {
             // Navigate to Test2Activity (you must create it)
             Intent intent = new Intent(NavigationActivity.this, QuestionActivity.class);
+            intent.putExtra("userName",getIntent().getStringExtra("userName"));
             startActivity(intent);
         });
 

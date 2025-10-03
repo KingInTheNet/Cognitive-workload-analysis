@@ -1,8 +1,11 @@
 package com.example.strissfulquiz;
 
 import android.Manifest;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.hardware.camera2.CameraAccessException;
 import android.hardware.camera2.CameraCaptureSession;
@@ -11,8 +14,11 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbManager;
 import android.media.MediaRecorder;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.CountDownTimer;
 import android.os.Environment;
@@ -33,13 +39,22 @@ import androidx.annotation.NonNull;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 
+import com.hoho.android.usbserial.driver.UsbSerialDriver;
+import com.hoho.android.usbserial.driver.UsbSerialPort;
+import com.hoho.android.usbserial.driver.UsbSerialProber;
+
 import java.io.File;
+import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 
 public class QuestionActivity extends AppCompatActivity {
     private static final String TAG = "QuestionActivity";
@@ -62,12 +77,19 @@ public class QuestionActivity extends AppCompatActivity {
     private HandlerThread backgroundThread;
     private Handler backgroundHandler;
     private File videoFile;
+    private File GSRFile;
     boolean surfaceReady = false;
     int frontCameraId = -1;
     private static int videoIndex = 0;
-
     private static List<Integer> videoResources;
     private static List<String>  questionIds;
+
+    private boolean reading = false;
+
+    private static final String ACTION_USB_PERMISSION = "com.example.gsrserialapp.USB_PERMISSION";
+    private UsbManager usbManager;
+    private UsbSerialPort port;
+    private FileWriter fileWriter;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -118,6 +140,7 @@ public class QuestionActivity extends AppCompatActivity {
         videoView.setOnCompletionListener(mp -> {
             if (surfaceReady && (!isRecording)) {
                 openCamera();
+                connectToSerialDevice();
                 startTimer();
 
             } else {
@@ -150,14 +173,34 @@ public class QuestionActivity extends AppCompatActivity {
             Button clicked = (Button) v;
             selectedAnswer = clicked.getText().toString();
             stopRecordingAndSave(selectedAnswer);
+            reading = false;
+            try {
+//                File newFile = new File(videoFile.getParent(), userName + "_" + questionId + "_" + selectedAnswer + ".txt");
+//                fileWriter = new FileWriter(newFile, true);
+                if (port != null) port.close();
+                if (fileWriter != null) fileWriter.close();
+            } catch (IOException e) {
+                e.printStackTrace();
+            }
+            unregisterReceiver(usbReceiver);
         };
 
         btnA.setOnClickListener(answerListener);
         btnB.setOnClickListener(answerListener);
         btnC.setOnClickListener(answerListener);
         btnD.setOnClickListener(answerListener);
-        startBackgroundThread();
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+//        setupFileWriter();
+
+        // Register USB permission receiver
+        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            registerReceiver(usbReceiver, filter,RECEIVER_EXPORTED);
+        }
         // Assume userName and questionId are passed via Intent
+        startBackgroundThread();
+
+
     }
 
     // ---------- Camera2 Setup ----------
@@ -379,6 +422,108 @@ public class QuestionActivity extends AppCompatActivity {
             } catch (InterruptedException e) {
                 e.printStackTrace();
             }
+        }
+    }
+
+    //-----------Serial Management-----------
+
+    private void connectToSerialDevice() {
+        List<UsbSerialDriver> availableDrivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager);
+        if (availableDrivers.isEmpty()) {
+            Toast.makeText(this, "No USB device found", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        setupFileWriter();
+        UsbSerialDriver driver = availableDrivers.get(0);
+        UsbDevice device = driver.getDevice();
+
+        PendingIntent permissionIntent = PendingIntent.getBroadcast(this, 0, new Intent(ACTION_USB_PERMISSION), PendingIntent.FLAG_IMMUTABLE);
+        usbManager.requestPermission(device, permissionIntent);
+    }
+
+    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (ACTION_USB_PERMISSION.equals(intent.getAction())) {
+                synchronized (this) {
+                    UsbDevice device = intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                        openSerialPort(device);
+                    } else {
+                        Toast.makeText(context, "Permission denied", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }
+        }
+    };
+
+    private void openSerialPort(UsbDevice device) {
+        List<UsbSerialDriver> drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager);
+        UsbSerialDriver driver = drivers.get(0);
+        port = driver.getPorts().get(0);
+
+        try {
+            port.open(usbManager.openDevice(driver.getDevice()));
+            port.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE);
+
+            reading = true;
+            readDataThread();
+            Toast.makeText(this, "Connected to ESP32", Toast.LENGTH_SHORT).show();
+
+        } catch (IOException e) {
+            Toast.makeText(this, "Error opening port: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            e.printStackTrace();
+        }
+    }
+
+    private void readDataThread() {
+        new Thread(() -> {
+            byte[] buffer = new byte[64];
+            StringBuilder lineBuffer = new StringBuilder();
+
+            while (reading) {
+                try {
+                    int len = port.read(buffer, 1000);
+                    if (len > 0) {
+                        String data = new String(buffer, 0, len, StandardCharsets.UTF_8);
+                        lineBuffer.append(data);
+
+                        int newlineIndex;
+                        while ((newlineIndex = lineBuffer.indexOf("\n")) != -1) {
+                            String line = lineBuffer.substring(0, newlineIndex).trim();
+                            lineBuffer.delete(0, newlineIndex + 1);
+                            handleDataLine(line);
+                        }
+                    }
+                } catch (IOException e) {
+                    e.printStackTrace();
+                    break;
+                }
+            }
+        }).start();
+    }
+
+    private void handleDataLine(String line) {
+        try {
+            fileWriter.write(line + "\n");
+            fileWriter.flush();
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
+
+    private void setupFileWriter() {
+        String timestamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(new Date());
+        String fileName = "GSR_" + timestamp + questionId + "_answer_pending.txt";
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "MyAppGSRData");
+        GSRFile= new File(dir, fileName);
+
+        try {
+            fileWriter = new FileWriter(GSRFile, true);
+        } catch (IOException e) {
+            Log.d(TAG, "Failed to create file because");
+            e.printStackTrace();
+            Toast.makeText(this, "Failed to create file", Toast.LENGTH_SHORT).show();
         }
     }
 
